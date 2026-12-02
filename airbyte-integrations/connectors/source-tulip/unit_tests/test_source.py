@@ -8,6 +8,7 @@ import pytest
 import requests
 import requests_mock
 from source_tulip.source import SourceTulip
+from source_tulip.streams import TulipColumnMetadataStream, TulipTableStream
 
 
 @pytest.fixture
@@ -84,7 +85,8 @@ class TestStreams:
                 json=mock_tables_list,
             )
             streams = source.streams(mock_config)
-            assert len(streams) == 2
+            # Two tables plus the column metadata stream
+            assert len(streams) == 3
 
     def test_stream_names_match_tables(self, source, mock_config, mock_tables_list):
         with requests_mock.Mocker() as m:
@@ -93,10 +95,9 @@ class TestStreams:
                 json=mock_tables_list,
             )
             streams = source.streams(mock_config)
-            names = [s.name for s in streams]
+            names = [s.name for s in streams if isinstance(s, TulipTableStream)]
             # Each name should be generate_column_name(table_id, table_label)
-            assert len(names) == 2
-            assert all("__" in name for name in names)
+            assert names == ["inventory__tbl_abc123", "quality_checks__tbl_def456"]
 
     def test_streams_without_workspace(self, source, mock_config_minimal, mock_tables_list):
         with requests_mock.Mocker() as m:
@@ -105,7 +106,7 @@ class TestStreams:
                 json=mock_tables_list,
             )
             streams = source.streams(mock_config_minimal)
-            assert len(streams) == 2
+            assert len(streams) == 3
 
     def test_empty_tables(self, source, mock_config):
         with requests_mock.Mocker() as m:
@@ -115,3 +116,45 @@ class TestStreams:
             )
             streams = source.streams(mock_config)
             assert streams == []
+
+    def test_empty_tables_has_no_metadata_stream(self, source, mock_config):
+        with requests_mock.Mocker() as m:
+            m.get("https://test.tulip.co/api/v3/w/W456/tables", json=[])
+            streams = source.streams(mock_config)
+            assert not any(isinstance(s, TulipColumnMetadataStream) for s in streams)
+
+    def test_includes_column_metadata_stream(self, source, mock_config, mock_tables_list):
+        with requests_mock.Mocker() as m:
+            m.get("https://test.tulip.co/api/v3/w/W456/tables", json=mock_tables_list)
+            streams = source.streams(mock_config)
+            metadata = [s for s in streams if isinstance(s, TulipColumnMetadataStream)]
+            assert len(metadata) == 1
+            assert metadata[0].name == "tulip_column_metadata"
+
+    def test_column_naming_defaults_to_legacy(self, source, mock_config, mock_tables_list):
+        """A config saved before the option existed must keep label__id columns."""
+        assert "column_naming" not in mock_config
+        with requests_mock.Mocker() as m:
+            m.get("https://test.tulip.co/api/v3/w/W456/tables", json=mock_tables_list)
+            table_streams = [s for s in source.streams(mock_config) if isinstance(s, TulipTableStream)]
+            assert all(s.column_naming == "label_and_id" for s in table_streams)
+            assert "sku__sku" in table_streams[0].get_json_schema()["properties"]
+
+    def test_column_naming_id_reaches_streams(self, source, mock_config, mock_tables_list):
+        mock_config["column_naming"] = "id"
+        with requests_mock.Mocker() as m:
+            m.get("https://test.tulip.co/api/v3/w/W456/tables", json=mock_tables_list)
+            streams = source.streams(mock_config)
+            table_streams = [s for s in streams if isinstance(s, TulipTableStream)]
+            assert all(s.column_naming == "id" for s in table_streams)
+            assert "sku" in table_streams[0].get_json_schema()["properties"]
+            metadata = next(s for s in streams if isinstance(s, TulipColumnMetadataStream))
+            sku_row = next(r for r in metadata.read_records(None) if r["column_id"] == "sku")
+            assert sku_row["column_name"] == "sku"
+
+    def test_invalid_column_naming_raises(self, source, mock_config, mock_tables_list):
+        mock_config["column_naming"] = "label"
+        with requests_mock.Mocker() as m:
+            m.get("https://test.tulip.co/api/v3/w/W456/tables", json=mock_tables_list)
+            with pytest.raises(ValueError, match="column_naming"):
+                source.streams(mock_config)
