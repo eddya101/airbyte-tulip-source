@@ -5,7 +5,7 @@ data:
   connectorSubtype: api
   connectorType: source
   definitionId: 2fa9b46b-98fe-4110-9133-7c8046e9178c
-  dockerImageTag: 0.1.0
+  dockerImageTag: 0.2.0
   dockerRepository: airbyte/source-tulip
   documentationUrl: https://docs.airbyte.com/integrations/sources/tulip
   githubIssueLabel: source-tulip

@@ -6,7 +6,8 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-from source_tulip.streams import DEFAULT_LIMIT, TulipTableStream
+from airbyte_cdk.models import SyncMode
+from source_tulip.streams import COLUMN_METADATA_SCHEMA, DEFAULT_LIMIT, TulipColumnMetadataStream, TulipTableStream
 from source_tulip.utils import generate_column_name
 
 from unit_tests.conftest import MOCK_CONFIG, MOCK_TABLE_METADATA
@@ -402,3 +403,105 @@ class TestParseResponse:
         list(stream.parse_response(resp))
         # Partial batch in INCREMENTAL = last batch, should commit
         assert stream._last_updated_at == "2026-04-01T00:00:00Z"
+
+
+def _id_config():
+    return {**MOCK_CONFIG, "column_naming": "id"}
+
+
+class TestColumnNamingById:
+    def test_schema_uses_ids(self):
+        props = _make_stream(config=_id_config()).get_json_schema()["properties"]
+        assert "field1" in props
+        assert "field2" in props
+        assert generate_column_name("field1", "Field One") not in props
+
+    def test_schema_carries_label_as_title(self):
+        props = _make_stream(config=_id_config()).get_json_schema()["properties"]
+        assert props["field1"]["title"] == "Field One"
+        assert props["field2"] == {"type": ["null", "integer"], "title": "Field Two"}
+
+    def test_legacy_schema_has_no_title(self):
+        props = _make_stream().get_json_schema()["properties"]
+        assert all("title" not in schema for schema in props.values())
+
+    def test_schema_excludes_tablelink(self):
+        props = _make_stream(config=_id_config()).get_json_schema()["properties"]
+        assert "link1" not in props
+
+    def test_records_use_ids(self):
+        records = [{"id": "rec1", "field1": "hello", "field2": 42, "_sequenceNumber": 1, "_updatedAt": "2026-01-01T00:00:00Z"}]
+        result = list(_make_stream(config=_id_config()).parse_response(_mock_response(records)))[0]
+        assert result["field1"] == "hello"
+        assert result["field2"] == 42
+
+    def test_stream_name_is_unchanged(self):
+        """Table names keep label__id in both modes; only column names change."""
+        assert _make_stream(config=_id_config()).name == _make_stream().name == "test_table__t123"
+
+    def test_label_rename_does_not_change_schema_keys(self):
+        renamed = {**MOCK_TABLE_METADATA, "columns": [dict(c) for c in MOCK_TABLE_METADATA["columns"]]}
+        renamed["columns"][0]["label"] = "Renamed Field"
+        before = _make_stream(config=_id_config()).get_json_schema()["properties"].keys()
+        after = _make_stream(config=_id_config(), table_metadata=renamed).get_json_schema()["properties"].keys()
+        assert before == after
+
+    def test_label_rename_changes_legacy_schema_keys(self):
+        renamed = {**MOCK_TABLE_METADATA, "columns": [dict(c) for c in MOCK_TABLE_METADATA["columns"]]}
+        renamed["columns"][0]["label"] = "Renamed Field"
+        before = _make_stream().get_json_schema()["properties"].keys()
+        after = _make_stream(table_metadata=renamed).get_json_schema()["properties"].keys()
+        assert before != after
+
+    def test_invalid_naming_raises(self):
+        with pytest.raises(ValueError, match="column_naming"):
+            _make_stream(config={**MOCK_CONFIG, "column_naming": "label"})
+
+
+class TestCatalogMatchesRecords:
+    """The catalog and the emitted records must use identical column names."""
+
+    @pytest.mark.parametrize("naming", ["id", "label_and_id"])
+    def test_schema_keys_equal_record_keys(self, naming):
+        stream = _make_stream(config={**MOCK_CONFIG, "column_naming": naming})
+        record = {field: "x" for field in stream._get_allowed_fields()}
+        record["_sequenceNumber"] = 1
+        record["_updatedAt"] = "2026-01-01T00:00:00Z"
+        emitted = list(stream.parse_response(_mock_response([record])))[0]
+        assert set(emitted.keys()) == set(stream.get_json_schema()["properties"].keys())
+
+
+class TestColumnMetadataStream:
+    def _stream(self, naming="id"):
+        return TulipColumnMetadataStream(tables=[MOCK_TABLE_METADATA], column_naming=naming)
+
+    def test_properties(self):
+        stream = self._stream()
+        assert stream.name == "tulip_column_metadata"
+        assert stream.primary_key == ["table_id", "column_id"]
+        assert stream.get_json_schema() == COLUMN_METADATA_SCHEMA
+        assert stream.supports_incremental is False
+
+    def test_rows_share_one_timestamp_per_sync(self):
+        rows = list(self._stream().read_records(SyncMode.full_refresh))
+        assert len(rows) == 7
+        assert len({r["extracted_at"] for r in rows}) == 1
+
+    def test_row_keys_match_schema(self):
+        rows = list(self._stream().read_records(SyncMode.full_refresh))
+        assert all(set(r.keys()) == set(COLUMN_METADATA_SCHEMA["properties"].keys()) for r in rows)
+
+    def test_column_names_are_what_the_table_stream_emits(self):
+        """Every mapped column_name must exist in the table stream's schema, or views join to nothing."""
+        for naming in ("id", "label_and_id"):
+            table_stream = _make_stream(config={**MOCK_CONFIG, "column_naming": naming})
+            schema_keys = set(table_stream.get_json_schema()["properties"].keys())
+            rows = self._stream(naming).read_records(SyncMode.full_refresh)
+            emitted = {r["column_name"] for r in rows if not r["is_excluded"]}
+            assert emitted == schema_keys
+
+    def test_multiple_tables(self):
+        other = {"id": "T9", "label": "Other", "columns": [{"name": "a", "label": "A", "dataType": {"type": "string"}}]}
+        stream = TulipColumnMetadataStream(tables=[MOCK_TABLE_METADATA, other], column_naming="id")
+        rows = list(stream.read_records(SyncMode.full_refresh))
+        assert {r["table_id"] for r in rows} == {"T123", "T9"}

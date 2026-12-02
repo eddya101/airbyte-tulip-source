@@ -39,8 +39,42 @@ TULIP_TO_JSON_SCHEMA = {
 
 DEFAULT_JSON_SCHEMA_TYPE = {"type": ["null", "string"]}
 
+# Data types of the system fields, used by the column metadata stream.
+SYSTEM_FIELD_TYPES = {
+    "id": "string",
+    "_createdAt": "timestamp",
+    "_updatedAt": "timestamp",
+    "_sequenceNumber": "integer",
+}
 
-def generate_column_name(field_id: str, field_label: Optional[str] = None) -> str:
+# How destination column names are derived from Tulip columns.
+#   id:           the Tulip column ID alone (e.g. rqoqm). Stable across label renames.
+#   label_and_id: slug(label)__id (e.g. customer_name__rqoqm). Legacy behaviour; the
+#                 name changes whenever the column label is renamed in Tulip.
+COLUMN_NAMING_ID = "id"
+COLUMN_NAMING_LABEL_AND_ID = "label_and_id"
+COLUMN_NAMING_OPTIONS = (COLUMN_NAMING_ID, COLUMN_NAMING_LABEL_AND_ID)
+# Applied when a config has no column_naming key, so connections created before the
+# option existed keep emitting the column names they already have.
+DEFAULT_COLUMN_NAMING = COLUMN_NAMING_LABEL_AND_ID
+
+
+def get_column_naming(config: Mapping[str, Any]) -> str:
+    """Return the column naming mode for a source config.
+
+    Configs saved before the option existed have no column_naming key and
+    resolve to the legacy label_and_id mode.
+
+    Raises:
+        ValueError: If the configured value is not a supported mode.
+    """
+    naming = config.get("column_naming") or DEFAULT_COLUMN_NAMING
+    if naming not in COLUMN_NAMING_OPTIONS:
+        raise ValueError(f"Unsupported column_naming '{naming}'. Expected one of: {', '.join(COLUMN_NAMING_OPTIONS)}")
+    return naming
+
+
+def generate_column_name(field_id: str, field_label: Optional[str] = None, naming: str = COLUMN_NAMING_LABEL_AND_ID) -> str:
     """Generate Snowflake-friendly column name from Tulip field ID and label.
 
     Combines the human-readable label with the field ID to create unique,
@@ -48,13 +82,32 @@ def generate_column_name(field_id: str, field_label: Optional[str] = None) -> st
 
     Ported exactly from the Fivetran connector.
 
+    With naming="id" the label is ignored and the sanitized field ID alone is
+    returned, so the name does not change when the label is renamed in Tulip.
+    Stream (table) names always use the default label_and_id naming.
+
     Args:
         field_id: Tulip field ID (required, unique identifier).
         field_label: Tulip field label (human-readable name).
+        naming: "label_and_id" (default, label__id) or "id" (ID only).
 
     Returns:
-        Snowflake-compatible column name with format label__id.
+        Snowflake-compatible column name.
+
+    Raises:
+        ValueError: If naming is unsupported, or if naming="id" and the field
+            ID has no usable characters.
     """
+    if naming == COLUMN_NAMING_ID:
+        clean_id = re.sub(r"[^a-z0-9_]", "", field_id.lower())
+        if not clean_id:
+            raise ValueError(f"Tulip field ID '{field_id}' has no characters usable in a column name")
+        if clean_id[0].isdigit():
+            clean_id = f"field_{clean_id}"
+        return clean_id
+    if naming != COLUMN_NAMING_LABEL_AND_ID:
+        raise ValueError(f"Unsupported column naming '{naming}'")
+
     if field_label and field_label.strip():
         label = field_label.strip().lower()
         label = label.replace(" ", "_").replace("-", "_")
@@ -135,7 +188,7 @@ def build_tables_url(subdomain: str, workspace_id: Optional[str]) -> str:
     return f"{base_url}/tables"
 
 
-def build_field_mapping(table_metadata: Mapping[str, Any]) -> Dict[str, str]:
+def build_field_mapping(table_metadata: Mapping[str, Any], naming: str = COLUMN_NAMING_LABEL_AND_ID) -> Dict[str, str]:
     """Build mapping from Tulip field IDs to human-readable column names.
 
     Skips system fields (id, _createdAt, _updatedAt, _sequenceNumber)
@@ -143,19 +196,83 @@ def build_field_mapping(table_metadata: Mapping[str, Any]) -> Dict[str, str]:
 
     Args:
         table_metadata: Table metadata from Tulip API.
+        naming: Column naming mode, see generate_column_name.
 
     Returns:
         Mapping of field_id -> column_name.
+
+    Raises:
+        ValueError: If two fields would produce the same column name, or a
+            column name would shadow a system field. Raising is deliberate:
+            the alternative is one column silently overwriting another.
     """
     field_mapping: Dict[str, str] = {}
+    owners: Dict[str, str] = {}
     for field in table_metadata.get("columns", []):
         field_id = field["name"]
         if field_id in SYSTEM_FIELD_NAMES:
             continue
         field_label = field.get("label", "")
-        column_name = generate_column_name(field_id, field_label)
+        column_name = generate_column_name(field_id, field_label, naming)
+        if column_name in SYSTEM_FIELD_NAMES:
+            raise ValueError(f"Tulip field '{field_id}' maps to column '{column_name}', which is a reserved system field name")
+        if column_name in owners:
+            raise ValueError(
+                f"Tulip fields '{owners[column_name]}' and '{field_id}' both map to column '{column_name}' "
+                f"in table '{table_metadata.get('id')}'"
+            )
+        owners[column_name] = field_id
         field_mapping[field_id] = column_name
     return field_mapping
+
+
+def build_column_metadata_records(
+    table_metadata: Mapping[str, Any],
+    naming: str,
+    extracted_at: str,
+) -> List[Dict[str, Any]]:
+    """Build one metadata row per column of a Tulip table.
+
+    Rows map the stable column ID to its current label and to the exact
+    column name this connector emits, so a destination view can present
+    readable names by joining on column_name instead of re-implementing the
+    naming rules.
+
+    Args:
+        table_metadata: Table metadata from Tulip API.
+        naming: Column naming mode in use for the table streams.
+        extracted_at: Timestamp stamped on every row of this snapshot.
+
+    Returns:
+        List of column metadata records, system fields first.
+    """
+    table_id = table_metadata["id"]
+    table_label = table_metadata.get("label", table_id)
+    stream_name = generate_column_name(table_id, table_label)
+    field_mapping = build_field_mapping(table_metadata, naming)
+
+    def row(column_id: str, label: Optional[str], column_name: str, data_type: Optional[str], is_system: bool, is_excluded: bool):
+        return {
+            "table_id": table_id,
+            "table_label": table_label,
+            "stream_name": stream_name,
+            "column_id": column_id,
+            "column_label": label,
+            "column_name": column_name,
+            "data_type": data_type,
+            "is_system_field": is_system,
+            "is_excluded": is_excluded,
+            "extracted_at": extracted_at,
+        }
+
+    records = [row(name, name, name, data_type, True, False) for name, data_type in SYSTEM_FIELD_TYPES.items()]
+    for field in table_metadata.get("columns", []):
+        field_id = field["name"]
+        if field_id in SYSTEM_FIELD_NAMES:
+            continue
+        data_type = field.get("dataType", {}).get("type")
+        records.append(row(field_id, field.get("label"), field_mapping[field_id], data_type, False, data_type == "tableLink"))
+    return records
 
 
 def build_allowed_fields(table_metadata: Mapping[str, Any]) -> List[str]:

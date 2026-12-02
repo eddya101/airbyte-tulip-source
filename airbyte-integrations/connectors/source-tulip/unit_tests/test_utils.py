@@ -4,12 +4,15 @@
 
 import pytest
 from source_tulip.utils import (
+    COLUMN_NAMING_ID,
     adjust_cursor_for_overlap,
     build_allowed_fields,
     build_api_url,
+    build_column_metadata_records,
     build_field_mapping,
     build_tables_url,
     generate_column_name,
+    get_column_naming,
     map_tulip_type_to_json_schema,
     transform_record,
 )
@@ -67,6 +70,65 @@ class TestGenerateColumnName:
     def test_mixed_case(self):
         result = generate_column_name("AbCdE", "My Field")
         assert result == "my_field__abcde"
+
+
+class TestGenerateColumnNameById:
+    def test_returns_id_only(self):
+        assert generate_column_name("rqoqm", "Customer Name", COLUMN_NAMING_ID) == "rqoqm"
+
+    def test_rename_does_not_change_column_name(self):
+        """The regression test for the bug: a label rename must not move the column."""
+        before = generate_column_name("rqoqm", "Customer Name", COLUMN_NAMING_ID)
+        after = generate_column_name("rqoqm", "Client Name", COLUMN_NAMING_ID)
+        assert before == after
+
+    def test_rename_changes_legacy_column_name(self):
+        """Documents the legacy behaviour the id mode exists to avoid."""
+        before = generate_column_name("rqoqm", "Customer Name")
+        after = generate_column_name("rqoqm", "Client Name")
+        assert before != after
+
+    @pytest.mark.parametrize("label", [None, "", "   ", "!@#"])
+    def test_label_is_ignored(self, label):
+        assert generate_column_name("rqoqm", label, COLUMN_NAMING_ID) == "rqoqm"
+
+    def test_ids_with_embedded_name_are_kept(self):
+        assert generate_column_name("lpvpe_greaterthan_65", "Greater than 65", COLUMN_NAMING_ID) == "lpvpe_greaterthan_65"
+
+    def test_mixed_case_is_lowercased(self):
+        assert generate_column_name("AbCdE", None, COLUMN_NAMING_ID) == "abcde"
+
+    def test_leading_digit_is_prefixed(self):
+        assert generate_column_name("123abc", None, COLUMN_NAMING_ID) == "field_123abc"
+
+    def test_unusable_id_raises(self):
+        with pytest.raises(ValueError, match="no characters usable"):
+            generate_column_name("!!!", "Label", COLUMN_NAMING_ID)
+
+    def test_unknown_naming_raises(self):
+        with pytest.raises(ValueError, match="Unsupported column naming"):
+            generate_column_name("rqoqm", "Label", "label")
+
+    def test_default_naming_is_unchanged(self):
+        assert generate_column_name("rqoqm", "Customer Name") == "customer_name__rqoqm"
+
+
+class TestGetColumnNaming:
+    def test_missing_key_is_legacy(self):
+        assert get_column_naming({"subdomain": "x"}) == "label_and_id"
+
+    def test_none_is_legacy(self):
+        assert get_column_naming({"column_naming": None}) == "label_and_id"
+
+    def test_id(self):
+        assert get_column_naming({"column_naming": "id"}) == "id"
+
+    def test_label_and_id(self):
+        assert get_column_naming({"column_naming": "label_and_id"}) == "label_and_id"
+
+    def test_invalid_raises(self):
+        with pytest.raises(ValueError, match="column_naming"):
+            get_column_naming({"column_naming": "label"})
 
 
 # --- map_tulip_type_to_json_schema ---
@@ -175,6 +237,95 @@ class TestBuildFieldMapping:
     def test_empty_columns(self):
         mapping = build_field_mapping({"columns": []})
         assert mapping == {}
+
+
+class TestBuildFieldMappingById:
+    def test_maps_to_ids(self, mock_table_metadata):
+        mapping = build_field_mapping(mock_table_metadata, COLUMN_NAMING_ID)
+        assert mapping["field1"] == "field1"
+        assert mapping["field2"] == "field2"
+
+    def test_collision_raises(self):
+        """IDs differing only by case sanitize to the same name; never overwrite silently."""
+        metadata = {
+            "id": "T1",
+            "columns": [
+                {"name": "AbC", "label": "One", "dataType": {"type": "string"}},
+                {"name": "abc", "label": "Two", "dataType": {"type": "string"}},
+            ],
+        }
+        with pytest.raises(ValueError, match="both map to column 'abc'"):
+            build_field_mapping(metadata, COLUMN_NAMING_ID)
+
+    def test_system_field_shadow_raises(self):
+        metadata = {
+            "id": "T1",
+            "columns": [{"name": "ID", "label": "Mine", "dataType": {"type": "string"}}],
+        }
+        with pytest.raises(ValueError, match="reserved system field"):
+            build_field_mapping(metadata, COLUMN_NAMING_ID)
+
+    def test_legacy_mapping_unchanged(self, mock_table_metadata):
+        assert build_field_mapping(mock_table_metadata)["field1"] == "field_one__field1"
+
+
+class TestBuildColumnMetadataRecords:
+    EXTRACTED_AT = "2026-11-27T00:00:00Z"
+
+    def _records(self, metadata, naming=COLUMN_NAMING_ID):
+        return build_column_metadata_records(metadata, naming, self.EXTRACTED_AT)
+
+    def test_includes_system_and_custom_columns(self, mock_table_metadata):
+        ids = [r["column_id"] for r in self._records(mock_table_metadata)]
+        assert ids == ["id", "_createdAt", "_updatedAt", "_sequenceNumber", "field1", "field2", "link1"]
+
+    def test_custom_column_row(self, mock_table_metadata):
+        row = next(r for r in self._records(mock_table_metadata) if r["column_id"] == "field1")
+        assert row["table_id"] == "T123"
+        assert row["table_label"] == "Test Table"
+        assert row["stream_name"] == "test_table__t123"
+        assert row["column_label"] == "Field One"
+        assert row["column_name"] == "field1"
+        assert row["data_type"] == "string"
+        assert row["is_system_field"] is False
+        assert row["is_excluded"] is False
+        assert row["extracted_at"] == self.EXTRACTED_AT
+
+    def test_system_field_rows(self, mock_table_metadata):
+        row = next(r for r in self._records(mock_table_metadata) if r["column_id"] == "_sequenceNumber")
+        assert row["column_name"] == "_sequenceNumber"
+        assert row["is_system_field"] is True
+        assert row["data_type"] == "integer"
+
+    def test_tablelink_is_flagged_excluded(self, mock_table_metadata):
+        row = next(r for r in self._records(mock_table_metadata) if r["column_id"] == "link1")
+        assert row["is_excluded"] is True
+
+    def test_column_name_follows_naming_mode(self, mock_table_metadata):
+        legacy = self._records(mock_table_metadata, "label_and_id")
+        row = next(r for r in legacy if r["column_id"] == "field1")
+        assert row["column_name"] == "field_one__field1"
+
+    def test_system_fields_in_metadata_are_not_duplicated(self):
+        metadata = {
+            "id": "T1",
+            "label": "T",
+            "columns": [
+                {"name": "id", "label": "ID", "dataType": {"type": "string"}},
+                {"name": "x", "label": "X", "dataType": {"type": "string"}},
+            ],
+        }
+        ids = [r["column_id"] for r in self._records(metadata)]
+        assert ids.count("id") == 1
+
+    def test_label_rename_keeps_column_name_and_updates_label(self, mock_table_metadata):
+        renamed = {**mock_table_metadata, "columns": [dict(c) for c in mock_table_metadata["columns"]]}
+        renamed["columns"][0]["label"] = "Renamed Field"
+        before = next(r for r in self._records(mock_table_metadata) if r["column_id"] == "field1")
+        after = next(r for r in self._records(renamed) if r["column_id"] == "field1")
+        assert before["column_name"] == after["column_name"]
+        assert before["column_label"] == "Field One"
+        assert after["column_label"] == "Renamed Field"
 
 
 # --- build_allowed_fields ---

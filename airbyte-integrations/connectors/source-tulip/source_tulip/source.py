@@ -9,8 +9,8 @@ import requests
 
 from airbyte_cdk.sources import AbstractSource
 from airbyte_cdk.sources.streams import Stream
-from source_tulip.streams import TulipTableStream, create_api_budget
-from source_tulip.utils import build_tables_url
+from source_tulip.streams import TulipColumnMetadataStream, TulipTableStream, create_api_budget
+from source_tulip.utils import build_tables_url, get_column_naming
 
 
 logger = logging.getLogger("airbyte")
@@ -53,7 +53,8 @@ class SourceTulip(AbstractSource):
         """Return one TulipTableStream per Tulip table.
 
         Calls GET /api/v3/tables (or workspace-scoped equivalent) to
-        discover all available tables, then instantiates a stream for each.
+        discover all available tables, then instantiates a stream for each,
+        plus a tulip_column_metadata stream mapping column IDs to labels.
         """
         url = build_tables_url(config["subdomain"], config.get("workspace_id"))
         response = requests.get(
@@ -79,4 +80,8 @@ class SourceTulip(AbstractSource):
             streams.append(stream)
 
         logger.info(f"Discovered {len(streams)} Tulip table(s)")
+
+        # Column ID -> label mapping, so destinations can present readable names.
+        if tables:
+            streams.append(TulipColumnMetadataStream(tables=tables, column_naming=get_column_naming(config)))
         return streams

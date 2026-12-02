@@ -9,28 +9,33 @@ Supports two-phase incremental sync: BOOTSTRAP then INCREMENTAL.
 
 import json
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Union
 
 import requests
 
+from airbyte_cdk.models import SyncMode
 from airbyte_cdk.sources.streams.call_rate import (
     HttpAPIBudget,
     HttpRequestMatcher,
     MovingWindowCallRatePolicy,
     Rate,
 )
+from airbyte_cdk.sources.streams import Stream
 from airbyte_cdk.sources.streams.core import IncrementalMixin
 from airbyte_cdk.sources.streams.http import HttpStream
 from airbyte_cdk.sources.streams.http.error_handlers import BackoffStrategy
 from airbyte_cdk.sources.streams.http.requests_native_auth import BasicHttpAuthenticator
 from source_tulip.utils import (
+    COLUMN_NAMING_ID,
     SYSTEM_FIELD_NAMES,
     SYSTEM_FIELDS_SCHEMA,
     adjust_cursor_for_overlap,
     build_allowed_fields,
+    build_column_metadata_records,
     build_field_mapping,
     generate_column_name,
+    get_column_naming,
     map_tulip_type_to_json_schema,
     transform_record,
 )
@@ -109,6 +114,7 @@ class TulipTableStream(HttpStream, IncrementalMixin):
         self.workspace_id = config.get("workspace_id")
         self.sync_from_date = config.get("sync_from_date")
         self.custom_filters: List[Dict[str, Any]] = json.loads(config.get("custom_filter_json", "[]") or "[]")
+        self.column_naming = get_column_naming(config)
 
         self._cursor_value: int = 0
         self._last_updated_at: Optional[str] = None
@@ -182,7 +188,9 @@ class TulipTableStream(HttpStream, IncrementalMixin):
         for field_name, schema in SYSTEM_FIELDS_SCHEMA.items():
             properties[field_name] = schema.copy()
 
-        # Custom fields from table metadata
+        # Custom fields from table metadata. Names come from the same mapping
+        # transform_record uses, so the catalog and the records cannot drift.
+        field_mapping = self._get_field_mapping()
         for field in self._table_metadata.get("columns", []):
             field_id = field["name"]
             if field_id in SYSTEM_FIELD_NAMES:
@@ -194,9 +202,12 @@ class TulipTableStream(HttpStream, IncrementalMixin):
             if tulip_type == "tableLink":
                 continue
 
+            column_schema = map_tulip_type_to_json_schema(tulip_type)
             field_label = field.get("label", "")
-            column_name = generate_column_name(field_id, field_label)
-            properties[column_name] = map_tulip_type_to_json_schema(tulip_type)
+            if self.column_naming == COLUMN_NAMING_ID and field_label:
+                # The column name is the bare ID, so carry the current label as metadata.
+                column_schema["title"] = field_label
+            properties[field_mapping[field_id]] = column_schema
 
         return {
             "$schema": "http://json-schema.org/draft-07/schema#",
@@ -208,7 +219,7 @@ class TulipTableStream(HttpStream, IncrementalMixin):
 
     def _get_field_mapping(self) -> Dict[str, str]:
         if self._field_mapping is None:
-            self._field_mapping = build_field_mapping(self._table_metadata)
+            self._field_mapping = build_field_mapping(self._table_metadata, self.column_naming)
         return self._field_mapping
 
     def _get_allowed_fields(self) -> List[str]:
@@ -366,3 +377,54 @@ class TulipTableStream(HttpStream, IncrementalMixin):
     @property
     def http_method(self) -> str:
         return "GET"
+
+
+COLUMN_METADATA_STREAM_NAME = "tulip_column_metadata"
+
+COLUMN_METADATA_SCHEMA: Dict[str, Any] = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+        "table_id": {"type": ["null", "string"]},
+        "table_label": {"type": ["null", "string"]},
+        "stream_name": {"type": ["null", "string"]},
+        "column_id": {"type": ["null", "string"]},
+        "column_label": {"type": ["null", "string"]},
+        "column_name": {"type": ["null", "string"]},
+        "data_type": {"type": ["null", "string"]},
+        "is_system_field": {"type": ["null", "boolean"]},
+        "is_excluded": {"type": ["null", "boolean"]},
+        "extracted_at": {"type": ["null", "string"], "format": "date-time"},
+    },
+}
+
+
+class TulipColumnMetadataStream(Stream):
+    """Maps stable Tulip column IDs to their current labels and emitted column names.
+
+    One row per column per table, rebuilt from the table metadata on every
+    sync. Select it with Full refresh | Append to keep a snapshot history, from
+    which a label rename is a simple comparison between consecutive snapshots.
+    Select Full refresh | Overwrite for current state only.
+    """
+
+    name = COLUMN_METADATA_STREAM_NAME
+    primary_key = ["table_id", "column_id"]
+
+    def __init__(self, tables: List[Mapping[str, Any]], column_naming: str):
+        self._tables = tables
+        self._column_naming = column_naming
+
+    def get_json_schema(self) -> Mapping[str, Any]:
+        return COLUMN_METADATA_SCHEMA
+
+    def read_records(
+        self,
+        sync_mode: SyncMode,
+        cursor_field: Optional[List[str]] = None,
+        stream_slice: Optional[Mapping[str, Any]] = None,
+        stream_state: Optional[Mapping[str, Any]] = None,
+    ) -> Iterable[Mapping[str, Any]]:
+        extracted_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        for table in self._tables:
+            yield from build_column_metadata_records(table, self._column_naming, extracted_at)

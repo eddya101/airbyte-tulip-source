@@ -66,3 +66,20 @@ connectionSpecification:
         - "[]"
         - '[{"field": "status", "functionType": "equal", "arg": "active"}]'
       order: 5
+    column_naming:
+      type: string
+      title: Column Naming
+      description: >-
+        How destination columns are named. 'id' uses the Tulip column ID alone
+        (for example 'rqoqm'), so renaming a column label in Tulip never changes
+        or orphans the destination column. Pair it with the 'tulip_column_metadata'
+        stream to map IDs back to readable labels. 'label_and_id' uses
+        '<label>__<id>' (for example 'customer_name__rqoqm'); the column name
+        changes when its label is renamed in Tulip, and the old column stops
+        updating. Changing this on an existing connection creates new columns, so
+        refresh the source schema and run a full refresh afterwards.
+      enum:
+        - id
+        - label_and_id
+      default: label_and_id
+      order: 6
